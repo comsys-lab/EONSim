@@ -72,6 +72,14 @@ void readMemConfig(MemoryConfig* memconfig, char* file_name)
 			memconfig->is_return_ptw = !!(atoi(buf));
 			continue;
 		}
+		if (!strncmp(opbuf, "fast_pagequeue", 15)){
+			memconfig->use_fast_pagequeue = !!(atoi(buf));
+			continue;
+		}
+		if (!strncmp(opbuf, "fast_reqlookup", 15)){
+			memconfig->use_fast_reqlookup = !!(atoi(buf));
+			continue;
+		}
 	}
 	fclose(f);
 }

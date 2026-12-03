@@ -19,6 +19,8 @@ _MNPUSIM_FIXED = {
     "tlb_pref_mode": 0,
     "ptw_num": 8,
     "pt_step_num": 1,
+    "fast_pagequeue": 1,
+    "fast_reqlookup": 1,
 }
 
 # Matrix-unit local buffer split (input:weight:output = 3:3:2, TPU-like).

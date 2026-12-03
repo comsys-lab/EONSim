@@ -306,6 +306,7 @@ class SpmPolicy(OnmemPolicy):
         self.access_per_vector = np.ceil(self.emb_dim * self.n_format_byte / self.mem_gran).astype(np.int32)
         self.spm_size = np.floor(self.mem_size / self.mem_gran).astype(np.int32)
         self.batch_counter = 0
+        self.fast = False
 
     def initialize(self):
         self.on_mem = self.set_spm()
@@ -389,6 +390,8 @@ class SpmPolicy(OnmemPolicy):
         return set(on_mem_set)
 
     def set_spm_oracle(self):
+        if self.fast:
+            return self._set_spm_oracle_fast()
         end_batch = min(self.batch_counter + self.prof_period, len(self.emb_dataset))
         access_freq = Counter()
         for batch_idx in range(self.batch_counter, end_batch):
@@ -399,6 +402,24 @@ class SpmPolicy(OnmemPolicy):
         most_common = access_freq.most_common()
         top_accesses = most_common[:min(self.spm_size, len(most_common))]
         return set(x[0] for x in top_accesses)
+
+    def _set_spm_oracle_fast(self):
+        end_batch = min(self.batch_counter + self.prof_period, len(self.emb_dataset))
+        parts = [
+            np.asarray(table, dtype=np.int64).ravel()
+            for batch_idx in range(self.batch_counter, end_batch)
+            for table in self.emb_dataset[batch_idx]
+        ]
+        if not parts:
+            return set()
+        allv = np.concatenate(parts)
+        if allv.shape[0] == 0:
+            return set()
+        # Break ties by first appearance to match Counter.most_common().
+        uniq, first, counts = np.unique(allv, return_index=True, return_counts=True)
+        order = np.lexsort((first, -counts))
+        top = uniq[order[:min(int(self.spm_size), uniq.shape[0])]]
+        return set(top.tolist())
 
     def post_access_processing(self, hit, tag, index, vec):
         if self.spm_policy == "spm_oracle":
@@ -454,13 +475,22 @@ class ProfilePolicy(OnmemPolicy):
         self._batch_spm_load = 0
         self._batch_logger_hit = 0
         self._batch_logger_miss = 0
+        self.fast = False
 
     def initialize(self):
         if self.profile_policy == "profile_dynamic_cache":
             self.logger_size = self.spm_size
-            self.logger = LRUModule(self.logger_size)
+            if self.fast:
+                self._logger_arr = np.zeros(0, dtype=np.int64)
+            else:
+                self.logger = LRUModule(self.logger_size)
         elif self.profile_policy == "profile_dynamic_SRRIP":
-            self.logger = [np.zeros((0, 2), dtype=np.int64) for _ in range(self.cache_set)]
+            if self.fast:
+                self._srrip_tags = np.zeros((self.cache_set, self.cache_way), dtype=np.int64)
+                self._srrip_rrpv = np.zeros((self.cache_set, self.cache_way), dtype=np.int64)
+                self._srrip_count = np.zeros(self.cache_set, dtype=np.int64)
+            else:
+                self.logger = [np.zeros((0, 2), dtype=np.int64) for _ in range(self.cache_set)]
         elif self.profile_policy == "profile_dynamic_count":
             if self.index_trace is None:
                 raise ValueError("index_trace is required for profile_dynamic_count")
@@ -498,6 +528,19 @@ class ProfilePolicy(OnmemPolicy):
                 for d_i in range(self.access_per_vector):
                     yield table_base + row_base + self.mem_gran * d_i
 
+    def _logger_is_empty(self):
+        if self.fast:
+            return self._logger_arr.shape[0] == 0
+        return self.logger.is_empty()
+
+    def _logger_as_array(self):
+        if self.fast:
+            out = np.zeros(self.logger_size, dtype=np.int64)
+            n = min(self._logger_arr.shape[0], self.logger_size)
+            out[:n] = self._logger_arr[:n]
+            return out
+        return self.logger.return_as_array()
+
     def _set_spm(self):
         on_mem_set = []
         vector_bytes = self.emb_dim * self.n_format_byte
@@ -505,9 +548,11 @@ class ProfilePolicy(OnmemPolicy):
 
         if self.profile_policy in {"profile_dynamic_cache", "profile_dynamic_SRRIP"}:
             logger_empty = (
-                self.profile_policy == "profile_dynamic_cache" and self.logger.is_empty()
+                self.profile_policy == "profile_dynamic_cache" and self._logger_is_empty()
             ) or (
-                self.profile_policy == "profile_dynamic_SRRIP" and all(len(i) == 0 for i in self.logger)
+                self.profile_policy == "profile_dynamic_SRRIP" and (
+                    int(self._srrip_count.sum()) == 0 if self.fast else all(len(i) == 0 for i in self.logger)
+                )
             )
 
             if logger_empty:
@@ -520,7 +565,10 @@ class ProfilePolicy(OnmemPolicy):
                 on_mem_arr = np.asarray(on_mem_set, dtype=np.int64)
             else:
                 if self.profile_policy == "profile_dynamic_cache":
-                    on_mem_arr = self.logger.return_as_array()[:self.spm_size]
+                    on_mem_arr = self._logger_as_array()[:self.spm_size]
+                elif self.fast:
+                    on_mem_arr = np.zeros(self.spm_size, dtype=np.int64)
+                    on_mem_arr[:self.cache_set * self.cache_way] = self._srrip_tags.reshape(-1)
                 else:
                     on_mem_arr = np.zeros(self.spm_size, dtype=np.int64)
                     for i in range(self.cache_set):
@@ -563,8 +611,64 @@ class ProfilePolicy(OnmemPolicy):
         else:
             raise NotImplementedError(f"Profile policy {self.profile_policy} not implemented")
 
-        self.on_mem_set = set(on_mem_arr)
+        if self.fast:
+            self._on_mem_sorted = np.sort(np.asarray(on_mem_arr, dtype=np.int64))
+        else:
+            self.on_mem_set = set(on_mem_arr)
         return on_mem_arr
+
+    def run_batch_fast(self, nb, table_items, stream=None):
+        """Process an entire batch of accesses using vectorized/compiled kernels."""
+        from helper_modules.numba_kernels import member_of_sorted
+
+        hits_out = []
+        for t, addrs in table_items:
+            addrs = np.asarray(addrs, dtype=np.int64)
+            h = member_of_sorted(self._on_mem_sorted, addrs)
+            n_hit = int(np.count_nonzero(h))
+            self._batch_hit += n_hit
+            self._batch_miss += int(addrs.shape[0]) - n_hit
+            hits_out.append(h)
+            if self.profile_policy == "profile_dynamic_count":
+                idx = np.asarray(self.index_trace[nb][t], dtype=np.int64)
+                counts = np.bincount(idx, minlength=self.vectors_per_table)
+                if counts.shape[0] > self.vectors_per_table:
+                    raise IndexError("vector index out of range for counter_arr")
+                self.counter_arr[0][t] += counts * int(self.access_per_vector)
+
+        if self.profile_policy == "profile_dynamic_SRRIP":
+            from helper_modules.numba_kernels import batch_tags_sets, profile_srrip_logger_run
+
+            a = np.ascontiguousarray(stream, dtype=np.int64)
+            index_bits = int(np.ceil(np.log2(self.cache_set))) if self.cache_set > 1 else 0
+            offset_bits = int(np.log2(self.cache_line_size - 1) + 1)
+            _, sets = batch_tags_sets(a, index_bits, offset_bits, self.cache_set)
+            lh = np.zeros(a.shape[0], dtype=np.uint8)
+            profile_srrip_logger_run(
+                a,
+                np.ascontiguousarray(sets),
+                self._srrip_tags,
+                self._srrip_rrpv,
+                self._srrip_count,
+                np.int64(2 ** self.rrpv_bits - 1),
+                np.int64(self.rrpv_insert),
+                lh,
+            )
+            n_lh = int(np.count_nonzero(lh))
+            self._batch_logger_hit += n_lh
+            self._batch_logger_miss += int(a.shape[0]) - n_lh
+
+        if self.profile_policy == "profile_dynamic_cache":
+            a = np.asarray(stream, dtype=np.int64)
+            if a.shape[0]:
+                rev = a[::-1]
+                uniq, first_in_rev = np.unique(rev, return_index=True)
+                recent = uniq[np.argsort(first_in_rev, kind="stable")]
+                old = self._logger_arr
+                keep_old = old[~member_of_sorted(uniq, old)]
+                self._logger_arr = np.concatenate([recent, keep_old])[:self.logger_size]
+
+        return hits_out
 
     def _get_index_bits(self, addr):
         if self.cache_set <= 1:

@@ -257,6 +257,18 @@ MemoryController::MemoryController(MemoryConfig memconfig)
 	}
 
     m_cur_buffer_idx = ~0;
+
+    m_fast_pagequeue = memconfig.use_fast_pagequeue;
+    m_fast_reqlookup = memconfig.use_fast_reqlookup;
+    // Tiled/token BW modes scan the shared queue globally, so keep the single multimap there.
+    if (m_fast_pagequeue && (memconfig.is_tiled_bw || memconfig.is_token_bw)){
+        m_fast_pagequeue = false;
+    }
+    m_chq.resize(m_module_num);
+    m_chq_seq = 0;
+    m_chq_size = 0;
+    m_req_count.resize(m_buffer_num);
+    m_req_total.assign(m_buffer_num, 0);
 }//should be followed by npumemSetup and dramSetup
 
 
@@ -359,12 +371,16 @@ void MemoryController::callback(uint64_t waddr, int module_idx)
     int i;
     uint64_t addr = calcPhyAddr(waddr, module_idx);
     //printf("Module idx: %d for address 0x%lx (original PA 0x%lx)\n", module_idx, waddr, addr);
-    for (i=0; i<m_buffer_num; i++){
-        list<uint64_t>::iterator iter = find(m_reqs[i]->begin(), m_reqs[i]->end(), addr);
-        if (iter != (m_reqs[i]->end())){
-			//remove only one element!
-            m_reqs[i]->erase(iter);
-            break;
+    if (m_fast_reqlookup){
+        i = popOutstandingReq(addr);
+    }else{
+        for (i=0; i<m_buffer_num; i++){
+            list<uint64_t>::iterator iter = find(m_reqs[i]->begin(), m_reqs[i]->end(), addr);
+            if (iter != (m_reqs[i]->end())){
+                //remove only one element!
+                m_reqs[i]->erase(iter);
+                break;
+            }
         }
     }
 
@@ -568,14 +584,27 @@ void MemoryController::atomic()
         m_npumemory[dpacket.npu_idx]->m_popped = false;
         m_npumemory[dpacket.npu_idx]->m_no_req = false;
         dpacket.paddr = paddr + (dpacket.vaddr - dpacket.page_addr);
-        m_reqs[dpacket.spm_idx]->push_back(dpacket.paddr);
+        if (m_fast_reqlookup){
+            pushOutstandingReq(dpacket.spm_idx, dpacket.paddr);
+        }else{
+            m_reqs[dpacket.spm_idx]->push_back(dpacket.paddr);
+        }
 		//printf("spm_idx: %d for PA 0x%lx\n", dpacket.spm_idx, dpacket.paddr);
         iter = m_tlbqueue->erase(iter);
-        m_pagequeue->insert(make_pair(exectick, dpacket));
+        if (m_fast_pagequeue){
+            fastInsertPageQueue(exectick, dpacket);
+        }else{
+            m_pagequeue->insert(make_pair(exectick, dpacket));
+        }
         if (exectick == ~(0l)){
             printf("Error: invalid exectick for address 0x%lx!\n", dpacket.vaddr);
             exit(-1);
         }
+    }
+
+    if (m_fast_pagequeue){
+        fastDramStage();
+        return;
     }
 
     //DRAMAccess
@@ -620,6 +649,86 @@ void MemoryController::atomic()
             break;//note that m_pagequeue is sorted wrt tick!
         }
     }
+}
+
+void MemoryController::fastInsertPageQueue(uint64_t exectick, DRAMPacket dpacket)
+{
+    dpacket.module_idx = calcModuleIdx(dpacket.paddr);
+    dpacket.module_addr = calcModuleAddr(dpacket.paddr);
+    uint32_t channel = (uint32_t)m_dramsim[dpacket.module_idx]->getChannel(dpacket.module_addr);
+    vector<ChannelPageQueue>& module_queues = m_chq[dpacket.module_idx];
+    if (module_queues.size() <= channel){
+        module_queues.resize(channel + 1);
+    }
+    ChannelPageQueue& cq = module_queues[channel];
+    map<PageQueueKey, DRAMPacket>& q = dpacket.is_write ? cq.writes : cq.reads;
+    q.insert(make_pair(PageQueueKey(exectick, m_chq_seq), dpacket));
+    m_chq_seq++;
+    m_chq_size++;
+}
+
+void MemoryController::fastDramStage()
+{
+    if (m_chq_size == 0){
+        return;
+    }
+    for (uint32_t m=0; m<m_module_num; m++){
+        for (uint32_t c=0; c<m_chq[m].size(); c++){
+            ChannelPageQueue& cq = m_chq[m][c];
+            bool read_blocked = false;
+            bool write_blocked = false;
+            while (true){
+                auto r = cq.reads.begin();
+                auto w = cq.writes.begin();
+                bool read_ready = (!read_blocked) && (r != cq.reads.end()) && (r->first.first <= m_clock);
+                bool write_ready = (!write_blocked) && (w != cq.writes.end()) && (w->first.first <= m_clock);
+                if (!read_ready && !write_ready){
+                    break;
+                }
+                bool pick_write = write_ready && ((!read_ready) || (w->first < r->first));
+                map<PageQueueKey, DRAMPacket>& q = pick_write ? cq.writes : cq.reads;
+                auto head = pick_write ? w : r;
+                const DRAMPacket& dpacket = head->second;
+                // A full channel queue stays full for the rest of this tick, so skip remaining entries of the same type.
+                if (!(m_dramsim[m]->WillAcceptTransaction(dpacket.module_addr, dpacket.is_write))){
+                    if (pick_write){
+                        write_blocked = true;
+                    }else{
+                        read_blocked = true;
+                    }
+                    continue;
+                }
+                m_npumemory[dpacket.npu_idx]->m_is_begin = true;
+                writeDRAMReqLog(m_clock, dpacket.paddr, dpacket.npu_idx);
+                m_dramsim[m]->AddTransaction(dpacket.module_addr, dpacket.is_write);
+                q.erase(head);
+                m_chq_size--;
+            }
+        }
+    }
+}
+
+void MemoryController::pushOutstandingReq(uint32_t spm_idx, uint64_t paddr)
+{
+    m_req_count[spm_idx][paddr]++;
+    m_req_total[spm_idx]++;
+}
+
+int MemoryController::popOutstandingReq(uint64_t addr)
+{
+    uint32_t i;
+    for (i=0; i<m_buffer_num; i++){
+        auto iter = m_req_count[i].find(addr);
+        if (iter != m_req_count[i].end()){
+            iter->second--;
+            if (iter->second == 0){
+                m_req_count[i].erase(iter);
+            }
+            m_req_total[i]--;
+            break;
+        }
+    }
+    return (int)i;
 }
 
 
@@ -676,6 +785,9 @@ bool MemoryController::checkSPMRequest(uint32_t spm_idx)
 //    if ((m_reqs[spm_idx]->size() == 0) && (m_cur_buffer_idx == spm_idx) && (m_npumemory[spm_idx%m_npu_num]->isReqEmpty(spm_idx))){
 //        m_cur_buffer_idx = ~0;
 //    }
+    if (m_fast_reqlookup){
+        return (m_req_total[spm_idx] == 0);
+    }
     return (m_reqs[spm_idx]->size() == 0);
 }
 

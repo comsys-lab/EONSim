@@ -264,6 +264,11 @@ class MemoryModel:
                                self.mnpusim_params.get("dram_config", ""))
         p = self.mnpusim_params
 
+        # Set EONSIM_MNPUSIM_FAST=0 to use the original mNPUsim queue/list structures for debugging.
+        fast_mnpusim = os.getenv("EONSIM_MNPUSIM_FAST", "1").strip() != "0"
+        fast_pq = int(p.get('fast_pagequeue', 1)) if fast_mnpusim else 0
+        fast_rl = int(p.get('fast_reqlookup', 1)) if fast_mnpusim else 0
+
         lines = [
             f"dramconfig_name     {ini_rel}",
             f"spm_latency         {p.get('spm_latency', 1)}",
@@ -274,6 +279,8 @@ class MemoryModel:
             f"dram_log            {p.get('dram_log', 0)}",
             f"dram_capacity       {p.get('dram_capacity_per_module', 0)}",
             f"module_num          {p.get('module_num', 1)}",
+            f"fast_pagequeue      {fast_pq}",
+            f"fast_reqlookup      {fast_rl}",
         ]
         with open(cfg_path, "w") as f:
             f.write("\n".join(lines) + "\n")

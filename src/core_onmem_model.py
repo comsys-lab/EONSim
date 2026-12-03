@@ -2,6 +2,7 @@ import numpy as np
 from tqdm import tqdm
 from helper_modules.helper import print_styled_header, print_styled_box
 from onmem_policies import LRUPolicy, SRRIPPolicy, LFUPolicy, OptPolicy, SpmPolicy, ProfilePolicy
+from helper_modules import numba_kernels
 
 class CoreAccessIterator:
     """Iterator for a core's memory accesses in table-partitioned multicore simulation"""
@@ -159,6 +160,11 @@ class CoreOnmem:
             recorded = sum(1 for slot in self.offmem_trace if slot is not None)
             print("[DEBUG] offmem_trace: {} recorded batch(es), {} warmup skipped".format(
                 recorded, len(self.offmem_trace) - recorded))
+
+        self.fast_cache = False
+        self.fast_profile = False
+        self.fast_spm = False
+        self._spm_sorted = None
     
     def _partition_tables_across_cores(self):
         """Partition embedding tables across multiple cores"""
@@ -177,6 +183,16 @@ class CoreOnmem:
         
         return table_ranges
 
+    def _log_onchip_backend(self, accelerated, reason):
+        disabled = numba_kernels.disabled_reason()
+        if disabled is not None:
+            print(f"[INFO] On-chip Numba/NumPy acceleration disabled ({disabled}); using Python implementation.")
+        elif self.debug:
+            if accelerated:
+                print(f"[DEBUG] On-chip backend ({self.mem_policy}): numba/numpy")
+            else:
+                print(f"[DEBUG] On-chip backend ({self.mem_policy}): python ({reason})")
+
     def set_policy(self, policy):
         self.mem_policy = policy
         if self.mem_type == "cache":
@@ -186,17 +202,34 @@ class CoreOnmem:
             cache_config = dict(self.cache_config)
             cache_config['set_count'] = self.cache_set
 
+            self.fast_cache = self._fast_cache_supported(self.mem_policy)
+            reason = (
+                "lfu_aging_interval > 0" if self.mem_policy == "cache_LFU"
+                else "uses Python implementation"
+            )
+            self._log_onchip_backend(self.fast_cache, reason)
+
             if self.onchip_structure in {"global_only", "two_level"}:
                 # In two-level mode, local buffer is treated as a prefetching buffer.
-                self.policy = self._create_cache_policy(self.mem_policy, cache_config, self.emb_dataset, self.num_cores)
+                if self.fast_cache:
+                    self.policy = self._create_fast_cache_policy(
+                        self.mem_policy, cache_config, self._partition_tables_across_cores()
+                    )
+                else:
+                    self.policy = self._create_cache_policy(self.mem_policy, cache_config, self.emb_dataset, self.num_cores)
                 self.policy.initialize()
                 self.on_mem = self.policy.on_mem
             elif self.onchip_structure == "local_only":
                 self.core_policies = []
                 table_ranges = self._partition_tables_across_cores()
                 for core_id, (table_start, table_end) in enumerate(table_ranges):
-                    core_dataset = [batch[table_start:table_end] for batch in self.emb_dataset]
-                    core_policy = self._create_cache_policy(self.mem_policy, cache_config, core_dataset, 1)
+                    if self.fast_cache:
+                        core_policy = self._create_fast_cache_policy(
+                            self.mem_policy, cache_config, [(table_start, table_end)]
+                        )
+                    else:
+                        core_dataset = [batch[table_start:table_end] for batch in self.emb_dataset]
+                        core_policy = self._create_cache_policy(self.mem_policy, cache_config, core_dataset, 1)
                     core_policy.initialize()
                     self.core_policies.append(core_policy)
 
@@ -207,6 +240,9 @@ class CoreOnmem:
             if not policy.startswith("spm_"):
                 raise ValueError(f"Invalid policy: '{policy}' for mem_type: '{self.mem_type}'")
             self.policy = SpmPolicy(self.mem_size, self.mem_gran, self.emb_dim, self.n_format_byte, self.emb_dataset, self.vectors_per_table, self.prof_period, self.mem_policy, self.num_cores, debug=self.debug)
+            self.fast_spm = numba_kernels.is_enabled() and self.mem_policy == "spm_oracle"
+            self._log_onchip_backend(self.fast_spm, "uses Python implementation")
+            self.policy.fast = self.fast_spm
             self.policy.initialize()
             self.on_mem = self.policy.on_mem
         elif self.mem_type == "profile":
@@ -216,6 +252,13 @@ class CoreOnmem:
             profile_cache_config = dict(self.cache_config)
             profile_cache_config['set_count'] = self.cache_set
 
+            self.fast_profile = self._fast_profile_supported(self.mem_policy)
+            reason = (
+                "--debug requires per-access logger stats" if (self.debug and self.mem_policy == "profile_dynamic_cache")
+                else "uses Python implementation"
+            )
+            self._log_onchip_backend(self.fast_profile, reason)
+
             if self.onchip_structure in {"global_only", "two_level"}:
                 self.policy = self._create_profile_policy(
                     self.mem_policy,
@@ -223,13 +266,18 @@ class CoreOnmem:
                     self.emb_dataset,
                     self.index_trace,
                 )
+                self.policy.fast = self.fast_profile
                 self.policy.initialize()
                 self.on_mem = self.policy.on_mem
             elif self.onchip_structure == "local_only":
                 self.core_policies = []
                 table_ranges = self._partition_tables_across_cores()
                 for core_id, (table_start, table_end) in enumerate(table_ranges):
-                    core_dataset = [batch[table_start:table_end] for batch in self.emb_dataset]
+                    if self.fast_profile:
+                        # ProfilePolicy only uses len(emb_dataset[0]) on the fast path.
+                        core_dataset = [[None] * (table_end - table_start)]
+                    else:
+                        core_dataset = [batch[table_start:table_end] for batch in self.emb_dataset]
                     core_index_trace = None
                     if self.index_trace is not None:
                         core_index_trace = [batch[table_start:table_end] for batch in self.index_trace]
@@ -240,12 +288,57 @@ class CoreOnmem:
                         core_dataset,
                         core_index_trace,
                     )
+                    core_policy.fast = self.fast_profile
                     core_policy.initialize()
                     self.core_policies.append(core_policy)
 
                 self.on_mem = [policy.on_mem for policy in self.core_policies]
             else:
                 raise NotImplementedError(f"Unknown on-chip structure: {self.onchip_structure}")
+
+    def _fast_cache_supported(self, policy):
+        if not numba_kernels.is_enabled():
+            return False
+        if policy == "cache_LFU":
+            return int(self.lfu_aging_interval) == 0
+        return policy in {"cache_SRRIP", "cache_OPT", "cache_LRU"}
+
+    def _fast_profile_supported(self, policy):
+        if not numba_kernels.is_enabled():
+            return False
+        if policy in {"profile_dynamic_count", "profile_dynamic_SRRIP"}:
+            return True
+        if policy == "profile_dynamic_cache":
+            return not self.debug
+        return False
+
+    def _create_fast_cache_policy(self, policy, cache_config, table_ranges):
+        if policy == "cache_SRRIP":
+            return numba_kernels.SRRIPArrayState(cache_config)
+        if policy == "cache_LRU":
+            return numba_kernels.LRUArrayState(cache_config)
+        if policy == "cache_LFU":
+            return numba_kernels.LFUArrayState(cache_config)
+        if policy == "cache_OPT":
+            state = numba_kernels.OptArrayState(cache_config)
+            state.prepare(self._flat_addrs_for_ranges(table_ranges))
+            return state
+        raise NotImplementedError(f"No compiled kernel for {policy}")
+
+    def _flat_addrs_for_ranges(self, table_ranges):
+        parts = []
+        for nb in range(len(self.emb_dataset)):
+            batch = self.emb_dataset[nb]
+            core_arrs = []
+            for ts, te in table_ranges:
+                arrs = [np.asarray(batch[nt], dtype=np.int64) for nt in range(ts, te)]
+                core_arrs.append(np.concatenate(arrs) if arrs else np.zeros(0, dtype=np.int64))
+            if len(core_arrs) == 1:
+                parts.append(core_arrs[0])
+            else:
+                order = numba_kernels.round_robin_order([a.shape[0] for a in core_arrs])
+                parts.append(np.concatenate(core_arrs)[order])
+        return np.concatenate(parts) if parts else np.zeros(0, dtype=np.int64)
 
     def _create_cache_policy(self, policy, cache_config, policy_dataset, policy_num_cores):
         if policy == "cache_LRU":
@@ -390,21 +483,36 @@ class CoreOnmem:
         total_accesses = sum(it.total_accesses for it in core_iterators)
         return core_iterators, total_accesses
 
+    def _spm_sorted_on_mem(self):
+        if self._spm_sorted is None or self._spm_sorted[0] is not self.on_mem:
+            arr = (
+                np.fromiter(self.on_mem, dtype=np.int64, count=len(self.on_mem))
+                if isinstance(self.on_mem, set)
+                else np.asarray(self.on_mem, dtype=np.int64)
+            )
+            self._spm_sorted = (self.on_mem, np.sort(arr))
+        return self._spm_sorted[1]
+
     def _simulate_spm_batch(self, nb, table_ranges):
         batch_hit = 0
         batch_miss = 0
         core_batch_stats = [[0, 0] for _ in range(self.num_cores)]
 
-        if isinstance(self.on_mem, set):
-            on_mem_array = np.array(list(self.on_mem), dtype=np.int64)
+        if self.fast_spm:
+            on_mem_sorted = self._spm_sorted_on_mem()
+            hit_of = lambda addrs: numba_kernels.member_of_sorted(on_mem_sorted, addrs)
         else:
-            on_mem_array = self.on_mem
+            if isinstance(self.on_mem, set):
+                on_mem_array = np.array(list(self.on_mem), dtype=np.int64)
+            else:
+                on_mem_array = self.on_mem
+            hit_of = lambda addrs: np.isin(addrs, on_mem_array)
 
         with tqdm(total=len(self.emb_dataset[nb]), desc=f"Batch {nb}") as pbar:
             for core_id in range(self.num_cores):
                 table_start, table_end = table_ranges[core_id]
                 for nt in range(table_start, table_end):
-                    hit_mask = np.isin(self.emb_dataset[nb][nt], on_mem_array)
+                    hit_mask = hit_of(self.emb_dataset[nb][nt])
 
                     num_hit = np.sum(hit_mask)
                     num_miss = np.sum(~hit_mask)
@@ -428,7 +536,81 @@ class CoreOnmem:
 
         return batch_hit, batch_miss, core_batch_stats
 
+    def _tally_fast_batch(self, nb, core_tables, core_hits, total_accesses):
+        batch_hit = 0
+        batch_miss = 0
+        core_batch_stats = [[0, 0] for _ in range(self.num_cores)]
+        record = nb >= self.warmup_batches
+
+        with tqdm(total=total_accesses, desc=f"Batch {nb}") as pbar:
+            for core_id in range(self.num_cores):
+                for (nt, addrs), h in zip(core_tables[core_id], core_hits[core_id]):
+                    length = int(addrs.shape[0])
+                    n_hit = int(np.count_nonzero(h))
+                    n_miss = length - n_hit
+                    batch_hit += n_hit
+                    batch_miss += n_miss
+                    core_batch_stats[core_id][0] += n_hit
+                    core_batch_stats[core_id][1] += n_miss
+                    if record and n_miss:
+                        miss = ~h
+                        self.offmem_trace[nb][nt][miss] = addrs[miss]
+                    pbar.update(length)
+
+        return batch_hit, batch_miss, core_batch_stats
+
+    def _simulate_cache_batch_fast(self, nb, table_ranges):
+        batch = self.emb_dataset[nb]
+        core_tables = [
+            [(nt, np.asarray(batch[nt], dtype=np.int64)) for nt in range(ts, te)]
+            for ts, te in table_ranges
+        ]
+        core_addrs = [
+            np.concatenate([a for _, a in tl]) if tl else np.zeros(0, dtype=np.int64)
+            for tl in core_tables
+        ]
+        total_accesses = sum(int(a.shape[0]) for a in core_addrs)
+
+        def tags_sets(addrs):
+            return numba_kernels.batch_tags_sets(
+                addrs, self.cache_index_bits, self.cache_offset_bits, self.cache_set
+            )
+
+        def split_hits(core_id, ch):
+            t_start = 0
+            table_hits = []
+            for _, addrs in core_tables[core_id]:
+                tl_len = int(addrs.shape[0])
+                table_hits.append(ch[t_start:t_start + tl_len])
+                t_start += tl_len
+            return table_hits
+
+        core_table_hits = []
+        if self.onchip_structure in {"global_only", "two_level"}:
+            lengths = [int(a.shape[0]) for a in core_addrs]
+            all_addrs = np.concatenate(core_addrs) if core_addrs else np.zeros(0, dtype=np.int64)
+            order = numba_kernels.round_robin_order(lengths)
+            tags, sets = tags_sets(all_addrs[order])
+            hits_in_order = self.policy.run(tags, sets)
+            hits_all = np.empty(all_addrs.shape[0], dtype=np.bool_)
+            hits_all[order] = hits_in_order
+            start = 0
+            for core_id, length in enumerate(lengths):
+                core_table_hits.append(split_hits(core_id, hits_all[start:start + length]))
+                start += length
+        elif self.onchip_structure == "local_only":
+            for core_id in range(self.num_cores):
+                tags, sets = tags_sets(core_addrs[core_id])
+                core_table_hits.append(split_hits(core_id, self.core_policies[core_id].run(tags, sets)))
+        else:
+            raise NotImplementedError(f"onchip_structure '{self.onchip_structure}' is not implemented.")
+
+        return self._tally_fast_batch(nb, core_tables, core_table_hits, total_accesses)
+
     def _simulate_cache_batch(self, nb, table_ranges):
+        if self.fast_cache:
+            return self._simulate_cache_batch_fast(nb, table_ranges)
+
         batch_hit = 0
         batch_miss = 0
         core_batch_stats = [[0, 0] for _ in range(self.num_cores)]
@@ -495,7 +677,68 @@ class CoreOnmem:
 
         return batch_hit, batch_miss, core_batch_stats
 
+    def _simulate_profile_batch_fast(self, nb, table_ranges):
+        batch = self.emb_dataset[nb]
+        core_tables = [
+            [(nt, np.asarray(batch[nt], dtype=np.int64)) for nt in range(ts, te)]
+            for ts, te in table_ranges
+        ]
+        total_accesses = sum(int(a.shape[0]) for tl in core_tables for _, a in tl)
+        needs_stream = self.mem_policy in {"profile_dynamic_cache", "profile_dynamic_SRRIP"}
+
+        def concat(arrs):
+            return np.concatenate(arrs) if arrs else np.zeros(0, dtype=np.int64)
+
+        core_hits = []
+        if self.onchip_structure in {"global_only", "two_level"}:
+            self.policy.begin_batch(nb)
+            items = [(nt, a) for tl in core_tables for nt, a in tl]
+            stream = None
+            if needs_stream:
+                core_addrs = [concat([a for _, a in tl]) for tl in core_tables]
+                order = numba_kernels.round_robin_order([a.shape[0] for a in core_addrs])
+                stream = concat(core_addrs)[order]
+            hits = self.policy.run_batch_fast(nb, items, stream)
+            k = 0
+            for tl in core_tables:
+                core_hits.append(hits[k:k + len(tl)])
+                k += len(tl)
+        elif self.onchip_structure == "local_only":
+            for core_policy in self.core_policies:
+                core_policy.begin_batch(nb)
+            for core_id in range(self.num_cores):
+                ts, _ = table_ranges[core_id]
+                tl = core_tables[core_id]
+                items = [(nt - ts, a) for nt, a in tl]
+                stream = concat([a for _, a in tl]) if needs_stream else None
+                core_hits.append(self.core_policies[core_id].run_batch_fast(nb, items, stream))
+        else:
+            raise NotImplementedError(f"onchip_structure '{self.onchip_structure}' is not implemented.")
+
+        batch_hit, batch_miss, core_batch_stats = self._tally_fast_batch(
+            nb, core_tables, core_hits, total_accesses
+        )
+
+        self.profile_batch_counter += 1
+        if self.onchip_structure in {"global_only", "two_level"}:
+            if self.profile_batch_counter % self.prof_period == 0:
+                self.policy.refresh_on_mem()
+            self.policy.end_batch(nb)
+            self.on_mem = self.policy.on_mem
+        else:
+            if self.profile_batch_counter % self.prof_period == 0:
+                for core_policy in self.core_policies:
+                    core_policy.refresh_on_mem()
+            for core_policy in self.core_policies:
+                core_policy.end_batch(nb)
+            self.on_mem = [policy.on_mem for policy in self.core_policies]
+
+        return batch_hit, batch_miss, core_batch_stats
+
     def _simulate_profile_batch(self, nb, table_ranges):
+        if self.fast_profile:
+            return self._simulate_profile_batch_fast(nb, table_ranges)
+
         batch_hit = 0
         batch_miss = 0
         core_batch_stats = [[0, 0] for _ in range(self.num_cores)]

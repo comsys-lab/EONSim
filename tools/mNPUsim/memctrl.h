@@ -1,6 +1,10 @@
 #include "DRAMsim3/src/dramsim3.h"
 #include "spm.h"
 #include "tlb.h"
+#include <map>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #ifndef __MEMCTRL_H__
 #define __MEMCTRL_H__
@@ -16,6 +20,16 @@ struct DRAMPacket
     uint64_t paddr;
     uint64_t page_addr;
 	uint64_t vaddr;
+    uint32_t module_idx;
+    uint64_t module_addr;
+};
+
+// Per-channel waiting queues keyed by (exectick, insertion seq) to preserve multimap ordering.
+typedef pair<uint64_t, uint64_t> PageQueueKey;
+struct ChannelPageQueue
+{
+    map<PageQueueKey, DRAMPacket> reads;
+    map<PageQueueKey, DRAMPacket> writes;
 };
 
 
@@ -60,6 +74,8 @@ struct MemoryConfig //shared
     bool is_token_bw = false;
     bool is_conserv_token = false;
     bool is_return_ptw = false;
+    bool use_fast_pagequeue = true;
+    bool use_fast_reqlookup = true;
 };
 
 
@@ -153,6 +169,18 @@ class MemoryController
 		bool m_fake_mode;//decoupling SPM-core timing and DRAM timing
 		bool m_log_activated;
         bool m_reqlog_activated;
+
+        bool m_fast_pagequeue;
+        bool m_fast_reqlookup;
+        vector<vector<ChannelPageQueue>> m_chq;
+        uint64_t m_chq_seq;
+        uint64_t m_chq_size;
+        vector<unordered_map<uint64_t, uint32_t>> m_req_count;
+        vector<uint64_t> m_req_total;
+        void fastInsertPageQueue(uint64_t exectick, DRAMPacket dpacket);
+        void fastDramStage();
+        void pushOutstandingReq(uint32_t spm_idx, uint64_t paddr);
+        int popOutstandingReq(uint64_t addr);
 
     public:
         MemoryController(MemoryConfig memconfig);
