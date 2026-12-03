@@ -4,7 +4,9 @@
 
 ## Table of Contents
 - [Introduction](#introduction)
-- [EONSim Overview](#eonsim-overview-work-in-progress)
+- [Quick Start](#quick-start)
+- [EONSim Overview](#eonsim-overview)
+- [Repository Structure](#repository-structure)
 
 ## Introduction
 
@@ -56,4 +58,30 @@ We design an analytical model for matrix operations inspired by prior work [Sama
 ### Output
 - `Main Results`: After the simulation, EONSim outputs the overall results and per-batch results.
 - `Energy Estimation`: Optionally, users can run energy estimation based on the energy estimation table obtained from Accelergy [Wu et al., ICCAD 2019].
+
+## Repository Structure
+```text
+EONSim/
+├── src/
+│   ├── simulator.py                  # Main entry point
+│   ├── req_generator.py              # Request generation and address translation
+│   ├── core_onmem_model.py           # On-chip memory simulation driver
+│   ├── onmem_policies.py             # Cache, SPM, and profile policy implementations
+│   ├── memory_model.py               # Off-chip memory simulation (mNPUsim wrapper)
+│   ├── runtime_model.py              # Compute cycle calculation
+│   ├── cache_modules/                # Cache data structures (LRU, LFU, SRRIP)
+│   ├── helper_modules/
+│   │   ├── config_loader.py          # Workload and memory YAML loading
+│   │   ├── config_builder.py         # Builds SimConfig from CLI args and YAMLs
+│   │   ├── energy_estimator.py       # Optional energy estimation
+│   │   ├── helper.py                 # Timing, logging, and output directory helpers
+│   │   └── numba_kernels.py          # Numba/NumPy kernels for on-chip simulation
+│   └── matrix_ops_sim/               # Matrix-operation analytical simulator
+├── configs/                          # Memory configs, DRAMsim3 .ini files, energy tables
+├── workload_configs/                 # Per-workload YAML configs (embedding + matrix ops)
+├── datasets/                         # Embedding access traces
+├── scripts/                          # Dockerfile and container helper script
+├── tools/mNPUsim/                    # Off-chip memory simulator (mNPUsim + DRAMsim3)
+└── run_sim.sh                        # Simulation runner script
+```
 

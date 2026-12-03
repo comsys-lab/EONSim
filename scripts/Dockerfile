@@ -51,7 +51,8 @@ RUN pip3 install --no-cache-dir \
     numpy==1.26.0 \
     PyYAML==6.0.2 \
     tqdm==4.66.5 \
-    colorama==0.4.6
+    colorama==0.4.6 \
+    numba==0.65.1
 
 # Change ownership of necessary directories to the new user
 RUN mkdir -p /workspace && chown -R ${USERNAME}:${USERNAME} /workspace
