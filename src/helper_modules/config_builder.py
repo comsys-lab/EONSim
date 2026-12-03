@@ -96,6 +96,20 @@ def _determine_onchip_structure(local_onmem_size, global_onmem_size):
     )
 
 
+_WORKLOAD_TYPE_ALIASES = {
+    "vdb": "vectordb",
+}
+
+
+def _resolve_workload_type(raw_workload_type):
+    raw = str(raw_workload_type).strip().lower() if raw_workload_type is not None else ""
+    if not raw:
+        raise ValueError(
+            "Invalid workload config: 'workload_type' must be a non-empty string"
+        )
+    return _WORKLOAD_TYPE_ALIASES.get(raw, raw)
+
+
 def _validate_config_values(
     emb_dim,
     vectors_per_table,
@@ -170,13 +184,9 @@ def build_sim_config(args):
     matrix_ops = cfg_loader.get_matrix_ops_config()
 
     raw_workload_type = gen_conf.get('workload_type', '')
-    workload_type = str(raw_workload_type).strip().lower()
-    if workload_type == '':
-        raise ValueError(
-            "Invalid workload config: 'workload_type' must be a non-empty string"
-        )
+    workload_type = _resolve_workload_type(raw_workload_type)
     if debug:
-        print(f"[DEBUG] Workload type from YAML: {workload_type}")
+        print(f"[DEBUG] Workload type: {workload_type} (raw: {raw_workload_type})")
 
     emb_dim = emb_conf['embedding_dim']
     embsize = emb_conf['emb_size_str']

@@ -208,12 +208,26 @@ class OptPolicy(OnmemPolicy):
         # This preserves legacy tie-break: first maximum -> smallest way index.
         self.next_use_heaps = [[] for _ in range(self.cache_set)]
         self.way_versions = np.zeros((self.cache_set, self.cache_way), dtype=np.int64)
+        # Rebuild the per-set heap once stale entries exceed this threshold.
+        self._heap_compact_threshold = max(4 * self.cache_way, 32)
 
     def _push_way_state(self, set_idx, way):
         self.way_versions[set_idx, way] += 1
         ver = int(self.way_versions[set_idx, way])
         next_use = int(self.on_mem_next_use[set_idx, way])
-        heapq.heappush(self.next_use_heaps[set_idx], (-next_use, int(way), ver))
+        heap = self.next_use_heaps[set_idx]
+        heapq.heappush(heap, (-next_use, int(way), ver))
+        if len(heap) > self._heap_compact_threshold:
+            self._compact_heap(set_idx)
+
+    def _compact_heap(self, set_idx):
+        """Rebuild the set's heap from live ways to drop stale version entries."""
+        valid = int(self.valid_count[set_idx])
+        next_use = self.on_mem_next_use[set_idx]
+        versions = self.way_versions[set_idx]
+        heap = [(-int(next_use[w]), w, int(versions[w])) for w in range(valid)]
+        heapq.heapify(heap)
+        self.next_use_heaps[set_idx] = heap
 
     def _peek_farthest_way(self, set_idx):
         heap = self.next_use_heaps[set_idx]
