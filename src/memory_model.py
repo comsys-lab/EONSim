@@ -3,6 +3,7 @@ import subprocess
 import shutil
 import math
 import tempfile
+import time
 from helper_modules.helper import print_styled_box
 
 # Fixed mNPUsim inputs that EONSim always uses.
@@ -32,6 +33,7 @@ class MemoryModel:
         emb_dim=0,
         n_format_byte=0,
         debug=False,
+        artifact_label=None,
     ):
         # offmem_trace: single-batch trace, i.e. list of per-table address arrays.
         self.script_dir = script_dir
@@ -48,6 +50,7 @@ class MemoryModel:
         self.generated_dram_config_relpath = None
         self.generated_npumem_list_relpath = None
         self.debug = debug
+        self.artifact_label = artifact_label
 
         # Analytical model parameters.
         self.offchip_issue_width = 1   # off-chip DMA issue width; increase to model wider DMA engines
@@ -349,8 +352,9 @@ class MemoryModel:
         else:
             if self.debug: print(f"[DEBUG] NPU memory config file verified: {full_npumem_config_path}")
         
+        mnpusim_bin = os.environ.get("EONSIM_MNPUSIM_BIN", "").strip() or "mnpusim"
         mnpusim_cmd = [
-            self.mnpusim_path + "/mnpusim",
+            os.path.join(self.mnpusim_path, mnpusim_bin),
             MNPUSIM_ARCH_CONFIG,
             MNPUSIM_REPLAY_NETWORK,
             dram_config_path,
@@ -437,6 +441,32 @@ class MemoryModel:
         # self.offmem_cycles_raw += (len(self.offmem_trace_last_batch) // 1024) * 41
         self._apply_analytical_model()
     
+    def _keep_mnpusim_artifacts(self):
+        """Copy raw mNPUsim outputs to EONSIM_KEEP_MNPUSIM_DIR before cleanup."""
+        keep_root = os.environ.get("EONSIM_KEEP_MNPUSIM_DIR", "").strip()
+        if not keep_root:
+            return
+        label = self.artifact_label or os.path.basename(self.eonsim_results_dir or "run")
+        dest = os.path.join(keep_root, label)
+        try:
+            if os.path.exists(dest):
+                shutil.rmtree(dest)
+            os.makedirs(dest)
+            if self.intermediate_dir:
+                output_txt = os.path.join(self.intermediate_dir, "output.txt")
+                if os.path.exists(output_txt):
+                    shutil.copy2(output_txt, os.path.join(dest, "mnpusim_output.txt"))
+            if self.eonsim_results_dir and os.path.isdir(self.eonsim_results_dir):
+                for name in os.listdir(self.eonsim_results_dir):
+                    src = os.path.join(self.eonsim_results_dir, name)
+                    if os.path.isdir(src):
+                        shutil.copytree(src, os.path.join(dest, name))
+                    else:
+                        shutil.copy2(src, os.path.join(dest, name))
+            print(f"[INFO] Kept mNPUsim outputs in {dest}")
+        except Exception as e:
+            print(f"[WARNING] Could not keep mNPUsim outputs in {dest}: {e}")
+
     def cleanup_intermediate_directory(self):
         if os.path.exists(self.intermediate_dir):
             shutil.rmtree(self.intermediate_dir)
@@ -461,14 +491,22 @@ class MemoryModel:
             self.setup_intermediate_directory()
             self.setup_eonsim_results_directory()  # Setup results directory with random suffix
             self.setup_eonsim_config_directory()
+
+            t0 = time.perf_counter()
             trace_file_path = self.generate_trace_file()
+            t1 = time.perf_counter()
+            print(f"(Time elapsed(s) in mNPUsim input trace writing: {t1 - t0:10.6f}sec)")
 
             # Execute mNPUsim
             self.execute_mnpusim(trace_file_path)
+            t2 = time.perf_counter()
+            print(f"(Time elapsed(s) in mNPUsim run: {t2 - t1:10.6f}sec)")
 
             # Extract results and apply analytical model.
             self.extract_results()
+            print(f"(Time elapsed(s) in mNPUsim result reading: {time.perf_counter() - t2:10.6f}sec)")
         finally:
+            self._keep_mnpusim_artifacts()
             # Always cleanup temporary artifacts even when an exception occurs.
             self.cleanup_intermediate_directory()
             self.cleanup_eonsim_results_directory()  # Cleanup results directory

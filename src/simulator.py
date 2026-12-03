@@ -6,6 +6,7 @@ from memory_model import MemoryModel
 from helper_modules.config_builder import build_sim_config
 from matrix_ops_sim.matrix_simulation import run_matrix_simulation
 import argparse
+import hashlib
 import numpy as np
 import os
 
@@ -167,13 +168,41 @@ if __name__ == "__main__":
     warmup_batches = sim_cfg.warmup_batches
     nbatches = sim_cfg.nbatches
 
+    skip_mnpusim = os.getenv("EONSIM_SKIP_MNPUSIM", "0").strip() == "1"
+    print_offmem_summary = os.getenv("EONSIM_PRINT_OFFMEM_SUMMARY", "0").strip() == "1"
+    offmem_dump_dir = os.getenv("EONSIM_OFFMEM_DUMP_DIR", "").strip()
+
+    def summarize_offmem(nb, offmem_slice):
+        digest = hashlib.sha256()
+        entries = 0
+        misses = 0
+        for arr in offmem_slice:
+            a = np.ascontiguousarray(np.asarray(arr), dtype=np.int64)
+            digest.update(a.tobytes())
+            entries += int(a.size)
+            misses += int(np.count_nonzero(a != -1))
+        print(f"[TEST] offmem b{nb}: entries={entries} misses={misses} sha256={digest.hexdigest()}")
+        if offmem_dump_dir:
+            os.makedirs(offmem_dump_dir, exist_ok=True)
+            flat = (
+                np.concatenate([np.asarray(a, dtype=np.int64) for a in offmem_slice])
+                if len(offmem_slice) else np.zeros(0, dtype=np.int64)
+            )
+            np.save(os.path.join(offmem_dump_dir, f"offmem_b{nb}.npy"), flat)
+
     print("\n\n\n START OFF-CHIP MEMORY SIMULATION \n")
     helper.set_timer()
 
     per_batch_memory_models = []   # (batch_idx, MemoryModel) for non-warmup batches
     for nb in range(nbatches):
         if nb < warmup_batches:
-            print(f"[INFO] Batch {nb}: warmup — skipping memory simulation.")
+            print(f"[INFO] Batch {nb}: warmup; skipping memory simulation.")
+            continue
+
+        if skip_mnpusim or print_offmem_summary:
+            summarize_offmem(nb, offmem_trace[nb])
+        if skip_mnpusim:
+            offmem_trace[nb] = None
             continue
 
         memory_model = MemoryModel(
@@ -190,11 +219,15 @@ if __name__ == "__main__":
             emb_dim=sim_cfg.emb_dim,
             n_format_byte=sim_cfg.n_format_byte,
             debug=sim_cfg.debug,
+            artifact_label=f"b{nb}",
         )
         memory_model.do_memory_simulation()
+        memory_model.offmem_trace = None
+        offmem_trace[nb] = None
         per_batch_memory_models.append((nb, memory_model))
 
-    MemoryModel.print_aggregate_stats(per_batch_memory_models)
+    if not skip_mnpusim:
+        MemoryModel.print_aggregate_stats(per_batch_memory_models)
 
     helper.end_timer("off-chip memory simulation")
     

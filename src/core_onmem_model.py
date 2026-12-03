@@ -90,6 +90,7 @@ class CoreOnmem:
         self.mem_gran = mem_gran
         self.prof_period = prof_period
         self.vectors_per_table = vectors_per_table
+        self.access_per_vector = max(1, int(np.ceil(emb_dim * n_format_byte / mem_gran))) if mem_gran > 0 else 1
 
         if mem_gran > 0 and emb_dim > 0 and n_format_byte > 0 and vectors_per_table > 0 and emb_dataset:
             num_tables = len(emb_dataset[0])
@@ -149,17 +150,13 @@ class CoreOnmem:
             self.rrpv_bits = self.cache_config.get('rrpv_bits', 0)
             self.rrpv_insert = self.cache_config.get('rrpv_insert', 0)
 
-        # Off-chip miss trace: one -1-filled array per (batch, table). Warmup batches get
-        # None because their misses are not recorded.
-        self.offmem_trace = [
-            [np.full_like(self.emb_dataset[nb][nt], -1) for nt in range(len(self.emb_dataset[nb]))]
-            if nb >= self.warmup_batches else None
-            for nb in range(len(self.emb_dataset))
-        ]
+        # Allocated lazily per batch in do_simulation() to avoid materializing addresses upfront.
+        self.offmem_trace = [None] * len(self.emb_dataset)
+        self._offmem_record = set()
         if self.debug:
-            recorded = sum(1 for slot in self.offmem_trace if slot is not None)
-            print("[DEBUG] offmem_trace: {} recorded batch(es), {} warmup skipped".format(
-                recorded, len(self.offmem_trace) - recorded))
+            recorded = max(0, len(self.emb_dataset) - self.warmup_batches)
+            skipped = len(self.emb_dataset) - recorded
+            print(f"[DEBUG] offmem_trace: lazy allocation ({recorded} batch(es) to record, {skipped} warmup skipped)")
 
         self.fast_cache = False
         self.fast_profile = False
@@ -429,9 +426,27 @@ class CoreOnmem:
         # Ensure index is within bounds for non-power-of-2 cache sets.
         return index_bits % self.cache_set
 
-    def do_simulation(self):
+    def _alloc_offmem_batch(self, nb):
+        if self.index_trace is not None:
+            return [
+                np.full(len(self.index_trace[nb][nt]) * self.access_per_vector, -1, dtype=np.int64)
+                for nt in range(len(self.index_trace[nb]))
+            ]
+        return [np.full_like(self.emb_dataset[nb][nt], -1) for nt in range(len(self.emb_dataset[nb]))]
+
+    def do_simulation(self, record_offmem_batches=None, on_batch_offmem=None):
         self.print_sim()
         if self.debug: print(f"[DEBUG] Running with {self.num_cores} core(s)")
+
+        self.access_results = []
+        self.core_access_results = [[] for _ in range(self.num_cores)]
+        self.batch_counter = 0
+        self.profile_batch_counter = 0
+        self.offmem_trace = [None] * len(self.emb_dataset)
+        if record_offmem_batches is None:
+            self._offmem_record = {nb for nb in range(len(self.emb_dataset)) if nb >= self.warmup_batches}
+        else:
+            self._offmem_record = set(record_offmem_batches)
 
         # Partition tables across cores
         table_ranges = self._partition_tables_across_cores()
@@ -439,7 +454,13 @@ class CoreOnmem:
             table_start, table_end = table_ranges[core_id]
             if self.debug: print(f"[DEBUG] [Core {core_id}] Tables {table_start}-{table_end-1}")
 
+        recorded_miss = 0
+        recorded_offmem = 0
+
         for nb in range(len(self.emb_dataset)):
+            if nb in self._offmem_record and self.offmem_trace[nb] is None:
+                self.offmem_trace[nb] = self._alloc_offmem_batch(nb)
+
             print(f"Processing batch {nb}...")
 
             if self.mem_type == 'spm':
@@ -455,19 +476,16 @@ class CoreOnmem:
             for core_id in range(self.num_cores):  # kept for potential future use
                 self.core_access_results[core_id].append(core_batch_stats[core_id])
 
-        # Verify offmem_trace integrity over the recorded (non-warmup) batches only.
-        total_miss = sum(self.access_results[nb][1]
-                         for nb in range(len(self.access_results))
-                         if nb >= self.warmup_batches)
-        offmem_count = 0
-        for nb in range(len(self.offmem_trace)):
-            if self.offmem_trace[nb] is None:
-                continue
-            for nt in range(len(self.offmem_trace[nb])):
-                offmem_count += np.sum(self.offmem_trace[nb][nt] != -1)
+            if self.offmem_trace[nb] is not None:
+                recorded_miss += batch_miss
+                recorded_offmem += sum(int(np.count_nonzero(arr != -1)) for arr in self.offmem_trace[nb])
+                if on_batch_offmem is not None:
+                    on_batch_offmem(nb, self.offmem_trace[nb])
+                    self.offmem_trace[nb] = None
 
-        if self.debug: print(f"[DEBUG] Total misses: {total_miss}, Offmem trace entries: {offmem_count}")
-        if offmem_count != total_miss:
+        # Verify offmem_trace integrity over the recorded batches only.
+        if self.debug: print(f"[DEBUG] Total misses: {recorded_miss}, Offmem trace entries: {recorded_offmem}")
+        if recorded_offmem != recorded_miss:
             print(f"[WARNING] Mismatch between miss count and offmem_trace entries!")
 
         print("Simulation Done")
@@ -523,7 +541,7 @@ class CoreOnmem:
                     core_batch_stats[core_id][1] += num_miss
 
                     miss_mask = ~hit_mask
-                    if nb >= self.warmup_batches:
+                    if self.offmem_trace[nb] is not None:
                         self.offmem_trace[nb][nt][miss_mask] = self.emb_dataset[nb][nt][miss_mask]
                     pbar.update(1)
 
@@ -540,7 +558,7 @@ class CoreOnmem:
         batch_hit = 0
         batch_miss = 0
         core_batch_stats = [[0, 0] for _ in range(self.num_cores)]
-        record = nb >= self.warmup_batches
+        record = self.offmem_trace[nb] is not None
 
         with tqdm(total=total_accesses, desc=f"Batch {nb}") as pbar:
             for core_id in range(self.num_cores):
@@ -637,7 +655,7 @@ class CoreOnmem:
                         else:
                             batch_miss += 1
                             core_batch_stats[core_id][1] += 1
-                            if nb >= self.warmup_batches:
+                            if self.offmem_trace[nb] is not None:
                                 self.offmem_trace[nb][table_id][vec_id] = addr
 
                         self.policy.post_access_processing(hit, tag, index, vec_id)
@@ -666,7 +684,7 @@ class CoreOnmem:
                         else:
                             batch_miss += 1
                             core_batch_stats[core_id][1] += 1
-                            if nb >= self.warmup_batches:
+                            if self.offmem_trace[nb] is not None:
                                 self.offmem_trace[nb][table_id][vec_id] = addr
 
                         core_policy.post_access_processing(hit, tag, index, vec_id)
@@ -775,7 +793,7 @@ class CoreOnmem:
                         else:
                             batch_miss += 1
                             core_batch_stats[core_id][1] += 1
-                            if nb >= self.warmup_batches:
+                            if self.offmem_trace[nb] is not None:
                                 self.offmem_trace[nb][table_id][vec_id] = addr
 
                         self.policy.post_access_processing(hit, tag, index, vec_id)
@@ -824,7 +842,7 @@ class CoreOnmem:
                         else:
                             batch_miss += 1
                             core_batch_stats[core_id][1] += 1
-                            if nb >= self.warmup_batches:
+                            if self.offmem_trace[nb] is not None:
                                 self.offmem_trace[nb][table_id][vec_id] = addr
 
                         core_policy.post_access_processing(hit, tag, index, vec_id)

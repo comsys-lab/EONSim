@@ -138,13 +138,13 @@ uint64_t NPUMemory::npu2dramTick(uint64_t npu_clock)
 // name: NPUMemory::dram2npuTick
 // usage: reverse of npu2dramTick
 //--------------------------------------------------
-
+// Round down so dram2npuTick(npu2dramTick(c)) stays at c for non-integer clock ratios.
 uint64_t NPUMemory::dram2npuTick(uint64_t dram_clock)
 {
     if (m_npumemconfig.dram_clockspeed == m_npumemconfig.npu_clockspeed){
         return dram_clock;
     }else{
-        return (uint64_t)ceil((double)dram_clock*(double)(m_npumemconfig.npu_clockspeed)/(double)(m_npumemconfig.dram_clockspeed));
+        return (uint64_t)floor((double)dram_clock*(double)(m_npumemconfig.npu_clockspeed)/(double)(m_npumemconfig.dram_clockspeed));
     }
 }
 

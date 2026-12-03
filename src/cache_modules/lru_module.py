@@ -1,14 +1,14 @@
 import numpy as np
 
 class Node:
-    """Doubly-linked list node for LRU cache"""
+    """Doubly linked list node for LRU cache"""
     def __init__(self, addr=None):
         self.addr = addr
         self.prev = None
         self.next = None
 
 class LRUModule:
-    """Hash map + doubly-linked list based LRU cache for O(1) operations"""
+    """Hash map + doubly linked list based LRU cache for O(1) operations"""
     def __init__(self, cache_way):
         self.cache_way = cache_way
         self.cache_map = {}  # addr -> Node mapping for O(1) lookup
@@ -25,7 +25,7 @@ class LRUModule:
         return self.cache_way
 
     def _remove_node(self, node):
-        """Remove node from doubly-linked list"""
+        """Remove node from doubly linked list"""
         prev_node = node.prev
         next_node = node.next
         prev_node.next = next_node
@@ -82,7 +82,7 @@ class LRUModule:
         return True
 
     def find_lru_in_candidates(self, candidates): # for LFU tie-breaking
-        """Return the least-recently-used address among candidates."""
+        """Return the least recently used address among candidates."""
         current = self.tail.prev
         while current != self.head:
             if current.addr in candidates:
